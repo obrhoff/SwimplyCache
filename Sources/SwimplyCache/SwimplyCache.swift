@@ -1,18 +1,19 @@
 import Foundation
+import os
 #if os(OSX)
     import AppKit
 #elseif os(iOS) || os(tvOS)
     import UIKit
 #endif
 
-public final class SwimplyCache<T: Hashable, S: Any> {
-    private final class Store<T: Hashable, S: Any> {
-        let value: S
+public final class SwimplyCache<T: Hashable & Sendable, S: Any>: @unchecked Sendable {
+    private final class Store<Key: Hashable, Value: Any>: @unchecked Sendable {
+        let value: Value
         let cost: Int
-        var prevKey: T?
-        var nextKey: T?
+        var prevKey: Key?
+        var nextKey: Key?
 
-        init(value: S, cost: Int, prevKey: T? = nil, nextKey: T? = nil) {
+        init(value: Value, cost: Int, prevKey: Key? = nil, nextKey: Key? = nil) {
             self.value = value
             self.cost = cost
             self.prevKey = prevKey
@@ -28,26 +29,24 @@ public final class SwimplyCache<T: Hashable, S: Any> {
     }
 
     private let pressure: DispatchSourceMemoryPressure
-    private var storage: [T: Store<T, S>]
-    private var notificationObservers: [NSObjectProtocol]?
-    private var lock: os_unfair_lock_s
+    private var notificationTasks: [Task<Void, Never>]?
+    private let lock = OSAllocatedUnfairLock(initialState: ())
+    private var storage: [T: Store<T, S>] = [:]
     private var rootKey: T?
     private var endKey: T?
-
-    public private(set) var totalCosts: Int
+    public private(set) var totalCosts: Int = 0
 
     public let countLimit: Int
     public let costLimit: Int
 
     public var itemsCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
         return storage.count
     }
 
     public init(countLimit: Int = .max, costLimit: Int = .max) {
-        lock = os_unfair_lock_s()
         pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.critical, .warning], queue: .main)
-        storage = [:]
-        totalCosts = 0
         self.countLimit = max(0, countLimit)
         self.costLimit = max(0, costLimit)
         registerObservers()
@@ -56,7 +55,8 @@ public final class SwimplyCache<T: Hashable, S: Any> {
     deinit {
         removeAll()
         pressure.cancel()
-        notificationObservers?.forEach { NotificationCenter.default.removeObserver($0) }
+        notificationTasks?.forEach { $0.cancel() }
+        notificationTasks?.removeAll()
     }
 }
 
@@ -74,33 +74,67 @@ private extension SwimplyCache {
         #elseif os(iOS) || os(tvOS)
             notifications += [UIApplication.didEnterBackgroundNotification]
         #endif
-
-        notificationObservers = notifications.map {
-            NotificationCenter.default.addObserver(forName: $0, object: nil, queue: nil) { [weak self] _ in
-                DispatchQueue.global(qos: .background).async { self?.remove(.all) }
+        
+        notificationTasks = notifications.map { notificationName in
+            Task { [weak self] in
+                for await _ in NotificationCenter.default.notifications(named: notificationName, object: nil) {
+                    self?.remove(.all)
+                }
             }
         }
     }
 
     func get(forKey key: T) -> S? {
-        let store = storage[key]
+        lock.lock()
+        defer { lock.unlock() }
 
-        if let store = store {
-            removeKey(key)
-            insert(store.value, forKey: key, cost: store.cost)
-        }
-
-        return store?.value
+        guard let store = storage[key] else { return nil }
+        removeKeyLocked(key)
+        insertLocked(store.value, forKey: key, cost: store.cost)
+        return store.value
     }
 
     func insert(_ val: S, forKey key: T, cost: Int) {
-        removeKey(key)
+        lock.lock()
+        defer { lock.unlock() }
+        insertLocked(val, forKey: key, cost: cost)
+    }
+
+    func removeKey(_ key: T) {
+        lock.lock()
+        defer { lock.unlock() }
+        removeKeyLocked(key)
+    }
+
+    func removeAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        storage.removeAll()
+        rootKey = nil
+        endKey = nil
+        totalCosts = 0
+    }
+
+    func removeByLimit(_ countLimit: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        removeByLimitLocked(countLimit)
+    }
+
+    func removeByCosts(_ costsLimit: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        removeByCostsLocked(costsLimit)
+    }
+
+    func insertLocked(_ val: S, forKey key: T, cost: Int) {
+        removeKeyLocked(key)
 
         if rootKey == nil {
             rootKey = key
         }
 
-        if let endKey = self.endKey {
+        if let endKey {
             storage[endKey]?.nextKey = key
         }
 
@@ -108,11 +142,11 @@ private extension SwimplyCache {
         endKey = key
         totalCosts += cost
 
-        removeByLimit(countLimit)
-        removeByCosts(costLimit)
+        removeByLimitLocked(countLimit)
+        removeByCostsLocked(costLimit)
     }
 
-    func removeKey(_ key: T) {
+    func removeKeyLocked(_ key: T) {
         let removeValue = storage.removeValue(forKey: key)
 
         if key == rootKey {
@@ -134,61 +168,45 @@ private extension SwimplyCache {
         totalCosts -= removeValue?.cost ?? 0
     }
 
-    func removeAll() {
-        storage.removeAll()
-        endKey = nil
-        rootKey = nil
-        totalCosts = 0
-    }
-
-    func removeByLimit(_ countLimit: Int) {
-        while itemsCount > countLimit {
+    func removeByLimitLocked(_ countLimit: Int) {
+        while storage.count > countLimit {
             guard let nextKey = rootKey else { break }
-            removeKey(nextKey)
+            removeKeyLocked(nextKey)
         }
     }
 
-    func removeByCosts(_ costsLimit: Int) {
+    func removeByCostsLocked(_ costsLimit: Int) {
         while totalCosts > costsLimit {
             guard let nextKey = rootKey else { break }
-            removeKey(nextKey)
+            removeKeyLocked(nextKey)
         }
-    }
-
-    func set(_ execute: () -> Void) {
-        os_unfair_lock_lock(&lock)
-        execute()
-        os_unfair_lock_unlock(&lock)
     }
 }
 
 public extension SwimplyCache {
     func value(forKey key: T) -> S? {
-        var value: S?
-        set {
-            value = get(forKey: key)
-        }
-        return value
+        get(forKey: key)
     }
 
     func setValue(_ val: S, forKey key: T, cost: Int = 0) {
-        set {
-            insert(val, forKey: key, cost: cost)
-        }
+        insert(val, forKey: key, cost: cost)
     }
 
     func remove(_ operation: RemoveOperation = .all) {
-        set {
-            switch operation {
-            case .all:
-                removeAll()
-            case let .key(key):
-                removeKey(key)
-            case let .byLimit(countLimit):
-                removeByLimit(countLimit)
-            case let .byCost(costLimit):
-                removeByCosts(costLimit)
-            }
+        lock.lock()
+        defer { lock.unlock() }
+        switch operation {
+        case .all:
+            storage.removeAll()
+            rootKey = nil
+            endKey = nil
+            totalCosts = 0
+        case let .key(key):
+            removeKeyLocked(key)
+        case let .byLimit(countLimit):
+            removeByLimitLocked(countLimit)
+        case let .byCost(costLimit):
+            removeByCostsLocked(costLimit)
         }
     }
 }

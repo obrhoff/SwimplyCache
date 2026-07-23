@@ -1,0 +1,30 @@
+# Current version of SwiftFormat used at Airbnb: 0.47.12
+
+--self init-only # redundantSelf
+--importgrouping testable-bottom # sortedImports
+--commas always # trailingCommas
+--trimwhitespace always # trailingSpace
+--voidtype void
+--ifdef no-indent #indent
+--header strip
+--wraparguments before-first # wrapArguments
+--wrapparameters before-first # wrapArguments
+--wrapcollections before-first # wrapArguments
+--wrapconditions after-first # wrapArguments
+--wrapreturntype if-multiline #wrapArguments
+--closingparen balanced # wrapArguments
+--funcattributes prev-line # wrapAttributes
+--typeattributes prev-line # wrapAttributes
+--extensionacl on-extension # extensionAccessControl
+--indent tab
+--line-between-guards true
+--line-after-marks true
+--type-blank-lines remove
+
+# rules
+--rules all
+--disable organizeDeclarations,unusedArguments,acronyms,privateStateVariables
+--enable sortSwitchCases
+--enable preferForLoop
+--enable preferKeyPath
+--enable sortSwitchCases

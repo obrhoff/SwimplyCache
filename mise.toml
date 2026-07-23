@@ -1,0 +1,8 @@
+[tools]
+swiftformat = "0.62.1"
+
+[tasks.format]
+description = "Format the codebase"
+run = [
+    "swiftformat .",
+]

@@ -206,3 +206,71 @@ extension SwimplyCacheTests {
 		#expect(cache.value(forKey: "TestKey") == nil)
 	}
 }
+
+extension SwimplyCacheTests {
+	@Test
+	func `total costs can be read while writing`() async {
+		let cache = SwimplyCache<Int, Int>()
+		await withTaskGroup(of: Void.self) { group in
+			group.addTask {
+				for index in 0 ..< 5000 {
+					cache.setValue(index, forKey: index % 50, cost: 1)
+				}
+			}
+			for _ in 0 ..< 4 {
+				group.addTask {
+					for _ in 0 ..< 5000 {
+						let costs = cache.totalCosts
+						#expect(costs >= 0 && costs <= 50)
+					}
+				}
+			}
+		}
+		#expect(cache.totalCosts == 50)
+	}
+
+	@Test
+	func `reads keep LRU order and cost accounting`() {
+		cache = SwimplyCache<String, String>(countLimit: 3)
+		cache.setValue("A", forKey: "a", cost: 1)
+		cache.setValue("B", forKey: "b", cost: 2)
+		cache.setValue("C", forKey: "c", cost: 4)
+
+		#expect(cache.value(forKey: "a") == "A")
+		#expect(cache.value(forKey: "a") == "A")
+		#expect(cache.totalCosts == 7)
+		#expect(cache.itemsCount == 3)
+
+		cache.setValue("D", forKey: "d", cost: 8)
+
+		#expect(cache.value(forKey: "b") == nil)
+		#expect(cache.value(forKey: "a") == "A")
+		#expect(cache.value(forKey: "c") == "C")
+		#expect(cache.value(forKey: "d") == "D")
+		#expect(cache.totalCosts == 13)
+
+		_ = cache.value(forKey: "a")
+		cache.setValue("E", forKey: "e", cost: 16)
+		#expect(cache.value(forKey: "c") == nil)
+		#expect(cache.totalCosts == 25)
+	}
+
+	@Test
+	func `expired entries are swept without being read`() async throws {
+		cache = SwimplyCache<String, String>()
+		for index in 0 ..< 10 {
+			cache.setValue("Value", forKey: "Expired-\(index)", cost: 1, ttl: .milliseconds(1))
+		}
+		cache.setValue("Value", forKey: "Alive")
+		try await Task.sleep(for: .milliseconds(50))
+		#expect(cache.itemsCount == 11)
+
+		for index in 0 ..< SwimplyCache<String, String>.sweepInterval {
+			cache.setValue("Value", forKey: "Filler-\(index)")
+		}
+
+		#expect(cache.itemsCount == 1 + SwimplyCache<String, String>.sweepInterval)
+		#expect(cache.totalCosts == 0)
+		#expect(cache.value(forKey: "Alive") == "Value")
+	}
+}

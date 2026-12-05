@@ -3,7 +3,7 @@
 ## What is this?
 **SwimplyCache** is a simple, threadsafe caching solution. It is internally backed by a LinkedHashMap and very fast compared to NSCache.
 
- **SwimplyCache** will automatically empty itself in the event of a memory warning or a app background event.
+ **SwimplyCache** will automatically empty itself in the event of a memory warning or a app background event. Expired entries are swept every 64 `setValue` calls, so they do not stay in memory until they are read.
 
 ## Usage
 

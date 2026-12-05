@@ -39,11 +39,21 @@ public final class SwimplyCache<T: Hashable & Sendable, S: Any>: @unchecked Send
 	private var storage: [T: Store<T, S>] = [:]
 	private var rootKey: T?
 	private var endKey: T?
-	public private(set) var totalCosts: Int = 0
+	private var _totalCosts: Int = 0
+	private var operationsSinceSweep: Int = 0
+
+	/// Expired entries are swept at most once per this many `setValue` calls.
+	static var sweepInterval: Int { 64 }
 
 	public let countLimit: Int
 	public let costLimit: Int
 	public let defaultTTL: Duration?
+
+	public var totalCosts: Int {
+		lock.lock()
+		defer { lock.unlock() }
+		return _totalCosts
+	}
 
 	public var itemsCount: Int {
 		lock.lock()
@@ -91,6 +101,19 @@ private extension SwimplyCache {
 		}
 	}
 
+	func moveToEndLocked(_ key: T) {
+		guard key != endKey, let store = storage[key] else { return }
+		let prev = store.prevKey
+		let next = store.nextKey
+		if key == rootKey { rootKey = next }
+		if let prev { storage[prev]?.nextKey = next }
+		if let next { storage[next]?.prevKey = prev }
+		if let endKey { storage[endKey]?.nextKey = key }
+		store.prevKey = endKey
+		store.nextKey = nil
+		endKey = key
+	}
+
 	func get(forKey key: T) -> S? {
 		lock.lock()
 		defer { lock.unlock() }
@@ -103,8 +126,7 @@ private extension SwimplyCache {
 			removeKeyLocked(key)
 			return nil
 		}
-		removeKeyLocked(key)
-		insertLocked(store.value, forKey: key, cost: store.cost, expiration: store.expiration)
+		moveToEndLocked(key)
 		return store.value
 	}
 
@@ -112,6 +134,11 @@ private extension SwimplyCache {
 		lock.lock()
 		defer { lock.unlock() }
 		insertLocked(val, forKey: key, cost: cost, expiration: expiration)
+		operationsSinceSweep += 1
+		if operationsSinceSweep >= Self.sweepInterval {
+			operationsSinceSweep = 0
+			removeExpiredLocked()
+		}
 	}
 
 	func removeKey(_ key: T) {
@@ -126,7 +153,7 @@ private extension SwimplyCache {
 		storage.removeAll()
 		rootKey = nil
 		endKey = nil
-		totalCosts = 0
+		_totalCosts = 0
 	}
 
 	func removeByLimit(_ countLimit: Int) {
@@ -154,7 +181,7 @@ private extension SwimplyCache {
 
 		storage[key] = Store(value: val, cost: cost, expiration: expiration, prevKey: endKey)
 		endKey = key
-		totalCosts += cost
+		_totalCosts += cost
 
 		removeByLimitLocked(countLimit)
 		removeByCostsLocked(costLimit)
@@ -179,7 +206,7 @@ private extension SwimplyCache {
 			storage[nextKey]?.prevKey = removeValue?.prevKey
 		}
 
-		totalCosts -= removeValue?.cost ?? 0
+		_totalCosts -= removeValue?.cost ?? 0
 	}
 
 	func removeByLimitLocked(_ countLimit: Int) {
@@ -193,7 +220,7 @@ private extension SwimplyCache {
 	}
 
 	func removeByCostsLocked(_ costsLimit: Int) {
-		while totalCosts > costsLimit {
+		while _totalCosts > costsLimit {
 			guard let nextKey = rootKey else {
 				break
 			}
@@ -230,7 +257,7 @@ public extension SwimplyCache {
 			storage.removeAll()
 			rootKey = nil
 			endKey = nil
-			totalCosts = 0
+			_totalCosts = 0
 
 		case let .key(key):
 			removeKeyLocked(key)
